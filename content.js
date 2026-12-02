@@ -73,9 +73,18 @@
     // re-enters Drive before its menu has finished closing, which leaves the
     // menu system stuck: "New" and the right-click menu stop opening. Let the
     // handler return first, like a real file picker would.
+    // A real picker also takes focus away from the page and gives it back when
+    // it closes. Drive appears to wait for that return before finishing its
+    // upload panel; without it the last upload stays "Uploading" and the panel
+    // blocks Drive's menus, right-click included.
+    origDispatch.call(window, new FocusEvent('blur'));
     setTimeout(() => {
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      // "change" only: Drive starts an upload for "input" too, so firing both
+      // uploaded every image twice. The duplicate hit a name clash ("Keep as
+      // separate file"), hung at "Starting upload..." and blocked the New menu.
       input.dispatchEvent(new Event('change', { bubbles: true }));
+      origDispatch.call(window, new FocusEvent('focus'));
+      origDispatch.call(document, new Event('visibilitychange'));
       LOG('handed files to Drive file input');
     }, 0);
   }
@@ -177,16 +186,23 @@
 
   // Drive's upload panel. While it shows an upload starting or in progress,
   // Drive won't take a new one: "New" stops opening and the next upload hangs.
+  const BUSY = /starting upload|uploading|preparing/i;
+
+  // Returns the busy panel's text (for logging), or null when Drive is idle.
   function driveBusy() {
-    return [...document.querySelectorAll('[role="dialog"], [role="region"], [aria-modal="true"]')]
+    const panel = [...document.querySelectorAll('[role="dialog"], [role="region"], [aria-modal="true"]')]
       .filter(visible)
-      .some((d) => /starting upload|uploading|preparing/i.test(d.textContent || ''));
+      .find((d) => BUSY.test(d.textContent || ''));
+    return panel ? (panel.textContent || '').trim().slice(0, 120) : null;
   }
 
   async function upload(files) {
-    if (driveBusy()) {
-      LOG('waiting for Drive to finish the current upload');
-      await waitFor(() => !driveBusy(), 120000);
+    const busyText = driveBusy();
+    if (busyText) {
+      WARN('waiting for Drive to finish the current upload; panel says:', busyText);
+      status(`Waiting for Drive to finish the previous upload…${waiting()}`);
+      const idle = await waitFor(() => !driveBusy(), 15000);
+      if (!idle) WARN('Drive still looks busy after 15s, uploading anyway');
       await sleep(500);
     }
     const job = { files, fed: false };
@@ -197,20 +213,6 @@
         const error = await attempt(job, reopen);
         if (job.fed) return true;
         WARN(error);
-        const btn = findNewButton();
-        const desc = (e) => e && `<${e.tagName.toLowerCase()} ${[...e.attributes]
-          .filter((a) => /^(aria-|role|guidedhelpid|data-tooltip|class$)/.test(a.name))
-          .map((a) => `${a.name}="${a.value.slice(0, 40)}"`).join(' ')}>`;
-        const r = btn?.getBoundingClientRect();
-        WARN('DIAG', JSON.stringify({
-          newButton: desc(btn),
-          newCandidates: document.querySelectorAll(
-            '[guidedhelpid="new_menu_button"], [aria-label="New"], [data-tooltip="New"]').length,
-          onTopOfButton: r ? desc(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) : null,
-          dialogs: [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')]
-            .filter(visible).map((d) => (d.textContent || '').trim().slice(0, 60)),
-          activeElement: desc(document.activeElement),
-        }, null, 1));
         escape();
         await sleep(600);
         if (job.fed) return true;
@@ -221,33 +223,49 @@
     }
   }
 
-  function toast(msg) {
+  // One status pill, reused, so messages replace each other instead of
+  // stacking. status() stays up while uploads run; toast() fades.
+  let pill = null;
+  let pillTimer = 0;
+
+  function status(msg, fade = false) {
     if (!document.body) return;
-    const el = document.createElement('div');
-    el.textContent = msg;
-    Object.assign(el.style, {
-      position: 'fixed', bottom: '24px', left: '50%', transform: 'translateX(-50%)',
-      background: '#202124', color: '#fff', padding: '10px 18px', borderRadius: '8px',
-      font: '14px/1.4 system-ui, sans-serif', zIndex: 2147483647,
-      boxShadow: '0 4px 12px rgba(0,0,0,.3)', transition: 'opacity .3s',
-    });
-    document.body.appendChild(el);
-    setTimeout(() => { el.style.opacity = '0'; }, 2200);
-    setTimeout(() => el.remove(), 2600);
+    if (!pill) {
+      pill = document.createElement('div');
+      Object.assign(pill.style, {
+        position: 'fixed', bottom: '24px', left: '50%', transform: 'translateX(-50%)',
+        background: '#202124', color: '#fff', padding: '10px 18px', borderRadius: '8px',
+        font: '14px/1.4 system-ui, sans-serif', zIndex: 2147483647, maxWidth: '80vw',
+        boxShadow: '0 4px 12px rgba(0,0,0,.3)', transition: 'opacity .3s',
+      });
+    }
+    if (!pill.isConnected) document.body.appendChild(pill);
+    pill.textContent = msg;
+    pill.style.opacity = '1';
+    clearTimeout(pillTimer);
+    if (fade) {
+      pillTimer = setTimeout(() => {
+        pill.style.opacity = '0';
+        pillTimer = setTimeout(() => pill.remove(), 300);
+      }, 2600);
+    }
   }
+
+  const toast = (msg) => status(msg, true);
 
   // ---- Queue: only one trip through Drive's menu can run at a time ----------
   const queue = []; // { file, path }
   let busy = false;
 
   const describe = (files) => (files.length === 1 ? files[0].name : `${files.length} images`);
+  const waiting = () => (queue.length ? ` · ${queue.length} waiting` : '');
 
   function handle(images, via) {
     const files = named(images);
     const path = location.pathname; // folder the user pasted into
     queue.push(...files.map((file) => ({ file, path })));
     LOG(`queued ${files.length} file(s) via ${via}:`, files.map((f) => f.name));
-    if (busy) toast(`Queued ${describe(files)}`);
+    if (busy) status(`Queued ${describe(files)}${waiting()}`);
     else drain();
   }
 
@@ -294,6 +312,7 @@
           notes.push(`Folder changed: ${moved} image(s) not uploaded. Paste again.`);
         }
         if (files.length) {
+          status(`Uploading ${describe(files)}…${waiting()}`);
           if (findUploadItem()) { escape(); await sleep(400); } // stale open menu
           const ok = await upload(files);
           if (ok) keys.forEach((k) => uploaded.add(k)); // failed ones can be pasted again
@@ -301,7 +320,8 @@
             ? `Uploading ${describe(files)}`
             : `Couldn’t start the upload of ${describe(files)}. Paste again.`);
         }
-        toast(notes.join(' · '));
+        const summary = notes.join(' · ') + waiting();
+        if (queue.length) status(summary); else toast(summary);
         if (queue.length) await sleep(1500); // let Drive's menu close and start the upload
       }
     } finally {
