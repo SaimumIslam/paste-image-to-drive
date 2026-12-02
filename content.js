@@ -42,15 +42,16 @@
 
   // Screenshots come in as "image.png" — give them a useful, unique name.
   // Real files copied from the file manager keep their own name.
+  const usedNames = new Set();
   function named(files) {
     const ts = stamp();
-    return files.map((f, i) => {
+    return files.map((f) => {
       if (f.name && !/^image\.\w+$/i.test(f.name)) return f;
-      const suffix = files.length > 1 ? ` (${i + 1})` : '';
       const ext = EXT[f.type] || 'png';
-      return new File([f], `Pasted image ${ts}${suffix}.${ext}`, {
-        type: f.type, lastModified: Date.now(),
-      });
+      let name = `Pasted image ${ts}.${ext}`;
+      for (let n = 2; usedNames.has(name); n++) name = `Pasted image ${ts} (${n}).${ext}`;
+      usedNames.add(name);
+      return new File([f], name, { type: f.type, lastModified: Date.now() });
     });
   }
 
@@ -59,7 +60,7 @@
   // intercept the file picker it tries to open, handing it our files directly.
   // The upload then goes into the current folder exactly like a manual upload.
 
-  let pending = null; // { files, done }
+  let pending = null; // { files, fed } while an upload is being started
 
   function feed(input) {
     const p = pending;
@@ -67,10 +68,16 @@
     const dt = new DataTransfer();
     p.files.forEach((f) => dt.items.add(f));
     input.files = dt.files;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    LOG('handed files to Drive file input');
-    p.done(true);
+    p.fed = true;
+    // We are inside Drive's own click handler here. Firing "change" right away
+    // re-enters Drive before its menu has finished closing, which leaves the
+    // menu system stuck: "New" and the right-click menu stop opening. Let the
+    // handler return first, like a real file picker would.
+    setTimeout(() => {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      LOG('handed files to Drive file input');
+    }, 0);
   }
 
   const isFileInput = (el) => el instanceof HTMLInputElement && el.type === 'file';
@@ -109,7 +116,10 @@
     }
   }
 
-  const visible = (el) => !!el && el.getClientRects().length > 0;
+  // Closed menus can stay in the DOM, hidden by visibility/opacity, and still
+  // have layout boxes. Treating those as open would break every later upload.
+  const visible = (el) => !!el && el.getClientRects().length > 0 &&
+    (el.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) ?? true);
 
   function findNewButton() {
     const direct = document.querySelector(
@@ -140,31 +150,75 @@
   });
 
   function escape() {
-    origDispatch.call(document.activeElement || document.body,
-      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    const target = document.activeElement || document.body;
+    for (const type of ['keydown', 'keyup']) {
+      origDispatch.call(target,
+        new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+    }
   }
 
-  function upload(files) {
-    return new Promise(async (resolve) => {
-      const timer = setTimeout(() => {
-        if (pending) { pending = null; WARN('timed out waiting for Drive file input'); escape(); }
-        resolve(false);
-      }, 4000);
-      pending = { files, done: (ok) => { clearTimeout(timer); resolve(ok); } };
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-      // Menu may already be open; otherwise wait for Drive to render "New".
-      if (!findUploadItem()) {
-        const btn = await waitFor(findNewButton, 2000);
-        if (!btn) { WARN('"New" button not found'); return; }
-        if (!pending) return;
-        fakeClick(btn);
+  // One pass through the menu. Returns what went wrong, or null on success.
+  async function attempt(job, reopen) {
+    // Menu may already be open; otherwise wait for Drive to render "New".
+    if (reopen || !findUploadItem()) {
+      const btn = await waitFor(findNewButton, 3000);
+      if (!btn) return '"New" button not found';
+      if (job.fed) return null;
+      fakeClick(btn);
+    }
+    const item = await waitFor(findUploadItem, 3000);
+    if (!item) return '"File upload" menu item not found';
+    if (job.fed) return null;
+    fakeClick(item);
+    return (await waitFor(() => job.fed, 3000)) ? null : 'timed out waiting for Drive file input';
+  }
+
+  // Drive's upload panel. While it shows an upload starting or in progress,
+  // Drive won't take a new one: "New" stops opening and the next upload hangs.
+  function driveBusy() {
+    return [...document.querySelectorAll('[role="dialog"], [role="region"], [aria-modal="true"]')]
+      .filter(visible)
+      .some((d) => /starting upload|uploading|preparing/i.test(d.textContent || ''));
+  }
+
+  async function upload(files) {
+    if (driveBusy()) {
+      LOG('waiting for Drive to finish the current upload');
+      await waitFor(() => !driveBusy(), 120000);
+      await sleep(500);
+    }
+    const job = { files, fed: false };
+    pending = job;
+    try {
+      // Second pass closes whatever is open and starts again from "New".
+      for (const reopen of [false, true]) {
+        const error = await attempt(job, reopen);
+        if (job.fed) return true;
+        WARN(error);
+        const btn = findNewButton();
+        const desc = (e) => e && `<${e.tagName.toLowerCase()} ${[...e.attributes]
+          .filter((a) => /^(aria-|role|guidedhelpid|data-tooltip|class$)/.test(a.name))
+          .map((a) => `${a.name}="${a.value.slice(0, 40)}"`).join(' ')}>`;
+        const r = btn?.getBoundingClientRect();
+        WARN('DIAG', JSON.stringify({
+          newButton: desc(btn),
+          newCandidates: document.querySelectorAll(
+            '[guidedhelpid="new_menu_button"], [aria-label="New"], [data-tooltip="New"]').length,
+          onTopOfButton: r ? desc(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) : null,
+          dialogs: [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')]
+            .filter(visible).map((d) => (d.textContent || '').trim().slice(0, 60)),
+          activeElement: desc(document.activeElement),
+        }, null, 1));
+        escape();
+        await sleep(600);
+        if (job.fed) return true;
       }
-
-      const item = await waitFor(findUploadItem, 2000);
-      if (!item) { WARN('"File upload" menu item not found'); escape(); return; }
-      if (!pending) return;
-      fakeClick(item);
-    });
+      return false;
+    } finally {
+      pending = null; // never leave later pastes blocked
+    }
   }
 
   function toast(msg) {
@@ -182,22 +236,83 @@
     setTimeout(() => el.remove(), 2600);
   }
 
-  let lastUpload = 0;
-  async function handle(images, via) {
-    if (pending || Date.now() - lastUpload < 1000) return; // de-dupe paste + fallback
-    lastUpload = Date.now();
+  // ---- Queue: only one trip through Drive's menu can run at a time ----------
+  const queue = []; // { file, path }
+  let busy = false;
+
+  const describe = (files) => (files.length === 1 ? files[0].name : `${files.length} images`);
+
+  function handle(images, via) {
     const files = named(images);
-    LOG(`uploading ${files.length} file(s) via ${via}:`, files.map((f) => f.name));
-    const ok = await upload(files);
-    toast(ok
-      ? (files.length === 1 ? `Uploading ${files[0].name}` : `Uploading ${files.length} images`)
-      : 'Couldn’t start the upload. Open DevTools console for details.');
+    const path = location.pathname; // folder the user pasted into
+    queue.push(...files.map((file) => ({ file, path })));
+    LOG(`queued ${files.length} file(s) via ${via}:`, files.map((f) => f.name));
+    if (busy) toast(`Queued ${describe(files)}`);
+    else drain();
+  }
+
+  // Images already handed to Drive since page load, as "folder|content hash".
+  const uploaded = new Set();
+
+  async function hashOf(file) {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (err) {
+      WARN('could not hash image, skipping duplicate check:', err);
+      return null; // upload it rather than lose it
+    }
+  }
+
+  async function drain() {
+    busy = true;
+    try {
+      while (queue.length) {
+        // Everything waiting goes in one batch. Drive uploads into the folder
+        // that is open now, so skip anything pasted into a different one.
+        const batch = queue.splice(0);
+        const hashes = await Promise.all(batch.map((q) => hashOf(q.file)));
+        const files = [];
+        const keys = new Set(); // new in this batch
+        let moved = 0;
+        let duplicates = 0;
+        batch.forEach(({ file, path }, i) => {
+          if (path !== location.pathname) return moved++;
+          const key = hashes[i] && `${path}|${hashes[i]}`;
+          if (key && (uploaded.has(key) || keys.has(key))) return duplicates++;
+          if (key) keys.add(key);
+          files.push(file);
+        });
+
+        const notes = []; // one toast per batch, so messages don't cover each other
+        if (duplicates) {
+          LOG(`skipped ${duplicates} duplicate(s)`);
+          notes.push(`Skipped ${duplicates} already uploaded image(s)`);
+        }
+        if (moved) {
+          WARN(`folder changed, ${moved} queued file(s) not uploaded`);
+          notes.push(`Folder changed: ${moved} image(s) not uploaded. Paste again.`);
+        }
+        if (files.length) {
+          if (findUploadItem()) { escape(); await sleep(400); } // stale open menu
+          const ok = await upload(files);
+          if (ok) keys.forEach((k) => uploaded.add(k)); // failed ones can be pasted again
+          notes.push(ok
+            ? `Uploading ${describe(files)}`
+            : `Couldn’t start the upload of ${describe(files)}. Paste again.`);
+        }
+        toast(notes.join(' · '));
+        if (queue.length) await sleep(1500); // let Drive's menu close and start the upload
+      }
+    } finally {
+      busy = false;
+    }
   }
 
   // 1) Normal path: the browser's paste event.
-  let pasteSeen = false;
+  let pasteCount = 0;
   window.addEventListener('paste', (e) => {
-    pasteSeen = true;
+    pasteCount++;
     if (!inFolderView() || isEditable(document.activeElement)) return;
     const images = imagesFrom(e.clipboardData);
     if (!images.length) {
@@ -216,8 +331,9 @@
     if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
     if ((e.key || '').toLowerCase() !== 'v') return;
     if (!inFolderView() || isEditable(document.activeElement)) return;
-    pasteSeen = false;
-    setTimeout(() => { if (!pasteSeen) readClipboardFallback(); }, 150);
+    if (e.repeat) return e.preventDefault(); // held keys must not flood the queue
+    const before = pasteCount;
+    setTimeout(() => { if (pasteCount === before) readClipboardFallback(); }, 150);
   }, true);
 
   async function readClipboardFallback() {
